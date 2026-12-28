@@ -4514,5 +4514,197 @@ fn test_diff_scoped_paths_skip_unrelated_copy_detection() -> TestResult {
     [EOF]
     ");
 
+    // Empty matcher (`Visit::Nothing`) must skip unrelated invalid renames.
+    let output = work_dir.run_jj([
+        "--ignore-working-copy",
+        "diff",
+        "--git",
+        "-r",
+        "after",
+        "none()",
+    ]);
+    insta::assert_snapshot!(output, @"");
+
+    Ok(())
+}
+
+#[test]
+fn test_diff_scoped_prefix_and_glob_matchers_skip_unrelated_copy_detection() -> TestResult {
+    let test_env = TestEnvironment::default();
+    test_env.run_jj_in(".", ["git", "init", "repo"]).success();
+    let work_dir = test_env.work_dir("repo");
+    let git_repo = gix::open(work_dir.root().join(".jj/repo/store/git"))?;
+
+    let write_tree =
+        |entries: &[(&str, gix::object::tree::EntryKind, gix::ObjectId)]| -> TestResult<gix::ObjectId> {
+            let tree = gix::objs::Tree {
+                entries: entries
+                    .iter()
+                    .map(|(filename, kind, oid)| gix::objs::tree::Entry {
+                        mode: (*kind).into(),
+                        filename: (*filename).into(),
+                        oid: *oid,
+                    })
+                    .collect(),
+            };
+            Ok(git_repo.write_object(&tree)?.detach())
+        };
+    let blob = gix::object::tree::EntryKind::Blob;
+    let tree = gix::object::tree::EntryKind::Tree;
+    let invalid_blob = git_repo.write_blob(b"unrelated\n")?.detach();
+    let src_blob = git_repo
+        .write_blob(b"line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\n")?
+        .detach();
+    let copy_blob = git_repo
+        .write_blob(b"line1\nline2\nline3\nline4\nline5\nline6\nline7\nchanged\n")?
+        .detach();
+    let mod_before = git_repo.write_blob(b"v1\n")?.detach();
+    let mod_after = git_repo.write_blob(b"v2\n")?.detach();
+
+    // >64 modified-only files in `mods/` so prefix scoping relies on filtering
+    // candidate copy targets rather than GitBackend's 64-path lookup shortcut.
+    let mod_names: Vec<String> = (0..70).map(|i| format!("f{i:02}")).collect();
+    let mods_before: Vec<_> = mod_names
+        .iter()
+        .map(|name| (name.as_str(), blob, mod_before))
+        .collect();
+    let mods_after: Vec<_> = mod_names
+        .iter()
+        .map(|name| (name.as_str(), blob, mod_after))
+        .collect();
+    let mods_before_tree = write_tree(&mods_before)?;
+    let mods_after_tree = write_tree(&mods_after)?;
+
+    let dir_after = write_tree(&[("copy", blob, copy_blob)])?;
+    let sub_before = write_tree(&[("zfile", blob, invalid_blob)])?;
+    let sub_after = write_tree(&[("zfile/", blob, invalid_blob)])?;
+    let before_tree = write_tree(&[
+        ("mods", tree, mods_before_tree),
+        ("src", blob, src_blob),
+        ("sub", tree, sub_before),
+    ])?;
+    let after_tree = write_tree(&[
+        ("dir", tree, dir_after),
+        ("mods", tree, mods_after_tree),
+        ("sub", tree, sub_after),
+    ])?;
+    let signature = gix::actor::Signature {
+        name: "Test User".into(),
+        email: "test.user@example.com".into(),
+        time: gix::date::Time::new(0, 0),
+    };
+    let mut time_buf = gix::date::parse::TimeBuf::default();
+    let sig = signature.to_ref(&mut time_buf);
+    let before = git_repo
+        .commit_as(
+            sig,
+            sig,
+            "refs/heads/before",
+            "before",
+            before_tree,
+            [] as [gix::ObjectId; 0],
+        )?
+        .detach();
+    git_repo.commit_as(sig, sig, "refs/heads/after", "after", after_tree, [before])?;
+
+    work_dir
+        .run_jj(["--ignore-working-copy", "git", "import"])
+        .success();
+
+    // Prefix matcher on a directory with >64 modified files and 0 additions.
+    let output = work_dir.run_jj([
+        "--ignore-working-copy",
+        "diff",
+        "--summary",
+        "-r",
+        "after",
+        "mods/",
+    ]);
+    assert!(output.status.success(), "{output}");
+    assert_eq!(output.stdout.raw().lines().count(), 70);
+
+    // Prefix matcher and subdirectory glob matcher both detect `src -> dir/copy`
+    // without touching the unrelated invalid rename in `sub/`.
+    for fileset in ["dir/", "glob:dir/*"] {
+        let output = work_dir.run_jj([
+            "--ignore-working-copy",
+            "diff",
+            "--git",
+            "-r",
+            "after",
+            fileset,
+        ]);
+        insta::allow_duplicates! {
+            insta::assert_snapshot!(output, @"
+            diff --git a/src b/dir/copy
+            rename from src
+            rename to dir/copy
+            index f62562a216..31a46f651b 100644
+            --- a/src
+            +++ b/dir/copy
+            @@ -5,4 +5,4 @@ line5
+             line5
+             line6
+             line7
+            -line8
+            +changed
+            [EOF]
+            ");
+        }
+    }
+
+    Ok(())
+}
+
+#[test]
+fn test_diff_broad_matchers_copy_detection() -> TestResult {
+    let test_env = TestEnvironment::default();
+    test_env.run_jj_in(".", ["git", "init", "repo"]).success();
+    let work_dir = test_env.work_dir("repo");
+
+    work_dir.write_file(
+        "src.txt",
+        "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\n",
+    );
+    work_dir.write_file("other", "v1\n");
+    work_dir.run_jj(["new"]).success();
+    work_dir.write_file(
+        "src.txt",
+        "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8-mod\n",
+    );
+    work_dir.write_file(
+        "copy.txt",
+        "line1\nline2\nline3\nline4\nline5\nline6\nline7\nchanged\n",
+    );
+    work_dir.write_file("other", "v2\n");
+
+    // Negated matcher (`Visit::SOME`) falls back to unscoped copy detection.
+    let output = work_dir.run_jj(["diff", "--summary", "~other"]);
+    insta::assert_snapshot!(output, @"
+    C {src.txt => copy.txt}
+    M src.txt
+    [EOF]
+    ");
+
+    // Root glob matcher (`Visit::SOME`) falls back to unscoped copy detection.
+    let output = work_dir.run_jj(["diff", "--summary", "glob:copy*"]);
+    insta::assert_snapshot!(output, @"
+    C {src.txt => copy.txt}
+    [EOF]
+    ");
+
+    // Default (`EverythingMatcher`) and `.` (`Visit::AllRecursively`).
+    for args in [vec!["diff", "--summary"], vec!["diff", "--summary", "."]] {
+        let output = work_dir.run_jj(args);
+        insta::allow_duplicates! {
+            insta::assert_snapshot!(output, @"
+            C {src.txt => copy.txt}
+            M other
+            M src.txt
+            [EOF]
+            ");
+        }
+    }
+
     Ok(())
 }

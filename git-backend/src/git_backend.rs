@@ -1539,6 +1539,19 @@ impl Backend for GitBackend {
                 return Ok(futures::stream::empty().boxed());
             }
 
+            // Omitting excluded `Addition` entries from `Tracker` avoids
+            // commit-wide similarity checks and blob reads, but can diverge
+            // from unscoped `get_copy_records` in three cases because
+            // `gix::diff::rewrites::Tracker` matches destinations globally:
+            // 1. Exact-match source stealing: an included destination may claim
+            //    a source that an excluded same-basename destination would have
+            //    claimed first.
+            // 2. Inexact similarity stealing: an included destination may claim
+            //    a source that a higher-similarity excluded destination would
+            //    have used first.
+            // 3. `COPY_REWRITES.limit`: shrinking the destination count can
+            //    bring `sources * destinations` under the limit, enabling
+            //    inexact detection that unscoped skips.
             let target_paths: HashSet<&[u8]> = paths
                 .iter()
                 .map(|path| path.as_internal_file_string().as_bytes())

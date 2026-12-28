@@ -74,6 +74,7 @@ use jj_lib::files::DiffLineIterator;
 use jj_lib::files::DiffLineNumber;
 use jj_lib::matchers::Matcher;
 use jj_lib::matchers::Visit;
+use jj_lib::matchers::VisitDirs;
 use jj_lib::merge::Diff;
 use jj_lib::merge::Merge;
 use jj_lib::merge::MergeBuilder;
@@ -81,7 +82,6 @@ use jj_lib::merged_tree::MergedTree;
 use jj_lib::repo::Repo;
 use jj_lib::repo_path::InvalidRepoPathError;
 use jj_lib::repo_path::RepoPath;
-use jj_lib::repo_path::RepoPathBuf;
 use jj_lib::revset::UserRevsetExpression;
 use jj_lib::rewrite::rebase_to_dest_parent;
 use jj_lib::settings::UserSettings;
@@ -717,16 +717,22 @@ pub async fn get_copy_records(
 ) -> BackendResult<Vec<CopyRecord>> {
     let paths = match matcher.visit(RepoPath::root()) {
         Visit::Nothing => return Ok(vec![]),
-        Visit::AllRecursively => None,
+        Visit::AllRecursively
+        | Visit::Specific {
+            dirs: VisitDirs::All,
+            ..
+        } => None,
         Visit::Specific { .. } => {
             let root_commit = store.get_commit_async(root).await?;
             let head_commit = store.get_commit_async(head).await?;
-            let matched: Vec<RepoPathBuf> = root_commit
-                .tree()
-                .diff(&head_commit.tree(), matcher)
-                .map(|entry| entry.path)
-                .collect()
-                .await;
+            let mut matched = Vec::new();
+            let mut diff_stream = root_commit.tree().diff(&head_commit.tree(), matcher);
+            while let Some(entry) = diff_stream.next().await {
+                let values = entry.values?;
+                if is_candidate_copy_target(&values) {
+                    matched.push(entry.path);
+                }
+            }
             if matched.is_empty() {
                 return Ok(vec![]);
             }
@@ -739,6 +745,13 @@ pub async fn get_copy_records(
         .try_filter(|record| future::ready(matcher.matches(&record.target)))
         .try_collect()
         .await
+}
+
+fn is_candidate_copy_target(values: &Diff<MergedTreeValue>) -> bool {
+    matches!(
+        values.after.as_resolved(),
+        Some(Some(TreeValue::File { .. }))
+    ) && (values.before.is_absent() || !values.before.is_resolved())
 }
 
 /// Renders diffs between `contents` in the specified `formats`.

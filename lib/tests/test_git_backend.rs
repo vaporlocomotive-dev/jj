@@ -448,6 +448,96 @@ fn test_copy_detection_file_and_dir() -> TestResult {
 }
 
 #[test]
+fn test_copy_detection_scoped_competing_excluded_addition() -> TestResult {
+    let test_repo = TestRepo::init_with_backend(TestRepoBackend::Git);
+    let repo = &test_repo.repo;
+    let store = repo.store();
+
+    // Case 1: exact-match source stealing.
+    // Unscoped matches `x/foo` -> `dir/foo` (same basename, score 2), leaving
+    // `other/bar` for `y/baz`. When `x/foo` is omitted, both sources score 1
+    // and `y/baz` picks the earlier-sorted `dir/foo`.
+    let mut tx = repo.start_transaction();
+    let exact_a = make_commit(
+        &mut tx,
+        vec![store.root_commit_id().clone()],
+        &[
+            (repo_path("dir/foo"), "same content\n"),
+            (repo_path("other/bar"), "same content\n"),
+        ],
+    );
+    let exact_b = make_commit(
+        &mut tx,
+        vec![exact_a.id().clone()],
+        &[
+            (repo_path("x/foo"), "same content\n"),
+            (repo_path("y/baz"), "same content\n"),
+        ],
+    );
+    assert_eq!(
+        get_copy_records(store, None, &exact_a, &exact_b),
+        hashmap! {
+            "x/foo".to_owned() => "dir/foo".to_owned(),
+            "y/baz".to_owned() => "other/bar".to_owned(),
+        }
+    );
+    assert_eq!(
+        get_copy_records(store, Some(&[repo_path_buf("y/baz")]), &exact_a, &exact_b),
+        hashmap! { "y/baz".to_owned() => "dir/foo".to_owned() }
+    );
+
+    // Case 2: inexact similarity matrix stealing.
+    // `src1` is closest to excluded `a_dst` (19/20 lines), and closer to `b_dst`
+    // (14/20 lines) than `src2` is (12/20 lines). Unscoped assigns `src1 -> a_dst`
+    // and `src2 -> b_dst`; when `a_dst` is omitted, `src1 -> b_dst` wins.
+    let lines = |prefix: &str, range: std::ops::RangeInclusive<u32>| -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        for i in range {
+            writeln!(out, "{prefix}-{i:02}").unwrap();
+        }
+        out
+    };
+    let common = lines("common", 1..=11);
+    let src1 = format!("{common}{}", lines("src1", 12..=20));
+    let src2 = format!("{common}{}", lines("src2", 12..=20));
+    let a_dst = format!("{common}{}a-dst-20\n", lines("src1", 12..=19));
+    let b_dst = format!(
+        "{common}{}{}{}",
+        lines("src1", 12..=14),
+        lines("src2", 15..=15),
+        lines("b-dst", 16..=20)
+    );
+    let inexact_a = make_commit(
+        &mut tx,
+        vec![store.root_commit_id().clone()],
+        &[(repo_path("src1"), &src1), (repo_path("src2"), &src2)],
+    );
+    let inexact_b = make_commit(
+        &mut tx,
+        vec![inexact_a.id().clone()],
+        &[(repo_path("a_dst"), &a_dst), (repo_path("b_dst"), &b_dst)],
+    );
+    assert_eq!(
+        get_copy_records(store, None, &inexact_a, &inexact_b),
+        hashmap! {
+            "a_dst".to_owned() => "src1".to_owned(),
+            "b_dst".to_owned() => "src2".to_owned(),
+        }
+    );
+    assert_eq!(
+        get_copy_records(
+            store,
+            Some(&[repo_path_buf("b_dst")]),
+            &inexact_a,
+            &inexact_b
+        ),
+        hashmap! { "b_dst".to_owned() => "src1".to_owned() }
+    );
+    Ok(())
+}
+
+#[test]
 fn test_jj_trees_header_with_one_tree() -> TestResult {
     let test_repo = TestRepo::init_with_backend(TestRepoBackend::Git);
     let repo = test_repo.repo;
