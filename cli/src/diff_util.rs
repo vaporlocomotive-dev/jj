@@ -73,6 +73,7 @@ use jj_lib::files::DiffLineHunkSide;
 use jj_lib::files::DiffLineIterator;
 use jj_lib::files::DiffLineNumber;
 use jj_lib::matchers::Matcher;
+use jj_lib::matchers::Visit;
 use jj_lib::merge::Diff;
 use jj_lib::merge::Merge;
 use jj_lib::merge::MergeBuilder;
@@ -80,6 +81,7 @@ use jj_lib::merged_tree::MergedTree;
 use jj_lib::repo::Repo;
 use jj_lib::repo_path::InvalidRepoPathError;
 use jj_lib::repo_path::RepoPath;
+use jj_lib::repo_path::RepoPathBuf;
 use jj_lib::revset::UserRevsetExpression;
 use jj_lib::rewrite::rebase_to_dest_parent;
 use jj_lib::settings::UserSettings;
@@ -708,13 +710,30 @@ pub async fn check_diff_revset_has_no_gaps(
 }
 
 pub async fn get_copy_records(
-    store: &Store,
+    store: &Arc<Store>,
     root: &CommitId,
     head: &CommitId,
     matcher: &dyn Matcher,
 ) -> BackendResult<Vec<CopyRecord>> {
-    // TODO: teach backend about matching path prefixes?
-    let stream = store.get_copy_records(None, root, head)?;
+    let paths = match matcher.visit(RepoPath::root()) {
+        Visit::Nothing => return Ok(vec![]),
+        Visit::AllRecursively => None,
+        Visit::Specific { .. } => {
+            let root_commit = store.get_commit_async(root).await?;
+            let head_commit = store.get_commit_async(head).await?;
+            let matched: Vec<RepoPathBuf> = root_commit
+                .tree()
+                .diff(&head_commit.tree(), matcher)
+                .map(|entry| entry.path)
+                .collect()
+                .await;
+            if matched.is_empty() {
+                return Ok(vec![]);
+            }
+            Some(matched)
+        }
+    };
+    let stream = store.get_copy_records(paths.as_deref(), root, head)?;
     // TODO: test record.source as well? should be AND-ed or OR-ed?
     stream
         .try_filter(|record| future::ready(matcher.matches(&record.target)))

@@ -424,6 +424,26 @@ fn test_copy_detection_file_and_dir() -> TestResult {
             "c/file".to_owned() => "c".to_owned(),
         }
     );
+    for (target, source) in [("b", "a"), ("a/file", "b/file"), ("c/file", "c")] {
+        assert_eq!(
+            get_copy_records(
+                repo.store(),
+                Some(&[repo_path_buf(target)]),
+                &commit_a,
+                &commit_b
+            ),
+            hashmap! { target.to_owned() => source.to_owned() }
+        );
+    }
+    assert_eq!(
+        get_copy_records(
+            repo.store(),
+            Some(&[repo_path_buf("a")]),
+            &commit_a,
+            &commit_b
+        ),
+        HashMap::default()
+    );
     Ok(())
 }
 

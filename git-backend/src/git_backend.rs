@@ -1491,78 +1491,139 @@ impl Backend for GitBackend {
         root_id: &CommitId,
         head_id: &CommitId,
     ) -> BackendResult<BoxStream<'_, BackendResult<CopyRecord>>> {
+        if paths.is_some_and(<[RepoPathBuf]>::is_empty) {
+            return Ok(futures::stream::empty().boxed());
+        }
         let repo = self.git_repo();
         let root_tree = self.read_tree_for_commit(&repo, root_id)?;
         let head_tree = self.read_tree_for_commit(&repo, head_id)?;
+        if root_tree.id == head_tree.id {
+            return Ok(futures::stream::empty().boxed());
+        }
 
-        let change_to_copy_record =
-            |change: gix::object::tree::diff::Change| -> BackendResult<Option<CopyRecord>> {
-                let gix::object::tree::diff::Change::Rewrite {
-                    source_location,
-                    source_entry_mode,
-                    source_id,
-                    entry_mode: dest_entry_mode,
-                    location: dest_location,
-                    ..
-                } = change
-                else {
-                    return Ok(None);
-                };
-                // TODO: Renamed symlinks cannot be returned because CopyRecord
-                // expects `source_file: FileId`.
-                if !source_entry_mode.is_blob() || !dest_entry_mode.is_blob() {
-                    return Ok(None);
-                }
+        const COPY_REWRITES: gix::diff::Rewrites = gix::diff::Rewrites {
+            copies: Some(gix::diff::rewrites::Copies {
+                source: gix::diff::rewrites::CopySource::FromSetOfModifiedFiles,
+                percentage: Some(0.5),
+            }),
+            percentage: Some(0.5),
+            limit: 1000,
+            track_empty: false,
+        };
 
-                let source = str::from_utf8(source_location)
-                    .map_err(|err| to_invalid_utf8_err(err, root_id))?;
-                let dest = str::from_utf8(dest_location)
-                    .map_err(|err| to_invalid_utf8_err(err, head_id))?;
-
-                let target = RepoPathBuf::from_internal_string(dest)
-                    .map_err(|err| to_read_object_err(err, head_id))?;
-                if !paths.is_none_or(|paths| paths.contains(&target)) {
-                    return Ok(None);
-                }
-
-                Ok(Some(CopyRecord {
-                    target,
-                    target_commit: head_id.clone(),
-                    source: RepoPathBuf::from_internal_string(source)
-                        .map_err(|err| to_read_object_err(err, root_id))?,
-                    source_file: FileId::from_bytes(source_id.as_bytes()),
-                    source_commit: root_id.clone(),
-                }))
-            };
+        let make_copy_record = |source_location: &gix::bstr::BStr,
+                                source_id: &gix::hash::oid,
+                                dest_location: &gix::bstr::BStr|
+         -> BackendResult<CopyRecord> {
+            let source =
+                str::from_utf8(source_location).map_err(|err| to_invalid_utf8_err(err, root_id))?;
+            let dest =
+                str::from_utf8(dest_location).map_err(|err| to_invalid_utf8_err(err, head_id))?;
+            Ok(CopyRecord {
+                target: RepoPathBuf::from_internal_string(dest)
+                    .map_err(|err| to_read_object_err(err, head_id))?,
+                target_commit: head_id.clone(),
+                source: RepoPathBuf::from_internal_string(source)
+                    .map_err(|err| to_read_object_err(err, root_id))?,
+                source_file: FileId::from_bytes(source_id.as_bytes()),
+                source_commit: root_id.clone(),
+            })
+        };
 
         let mut records: Vec<BackendResult<CopyRecord>> = Vec::new();
-        root_tree
-            .changes()
-            .map_err(|err| BackendError::Other(err.into()))?
-            .options(|opts| {
-                opts.track_path().track_rewrites(Some(gix::diff::Rewrites {
-                    copies: Some(gix::diff::rewrites::Copies {
-                        source: gix::diff::rewrites::CopySource::FromSetOfModifiedFiles,
-                        percentage: Some(0.5),
-                    }),
-                    percentage: Some(0.5),
-                    limit: 1000,
-                    track_empty: false,
-                }));
-            })
-            .for_each_to_obtain_tree_with_cache(
-                &head_tree,
-                &mut self.new_diff_platform()?,
-                |change| {
-                    match change_to_copy_record(change) {
-                        Ok(None) => {}
-                        Ok(Some(change)) => records.push(Ok(change)),
-                        Err(err) => records.push(Err(err)),
-                    }
-                    Ok(gix::object::tree::diff::Action::Continue(()))
-                },
+        if let Some(paths) = paths {
+            // Only blobs added (or replacing a tree) in `head_tree` can be copy
+            // targets. For small path sets, avoid walking the whole tree diff
+            // when none of the requested paths is a candidate addition.
+            if paths.len() <= 64 && !has_candidate_copy_target(&root_tree, &head_tree, paths)? {
+                return Ok(futures::stream::empty().boxed());
+            }
+
+            let target_paths: HashSet<&[u8]> = paths
+                .iter()
+                .map(|path| path.as_internal_file_string().as_bytes())
+                .collect();
+            let mut delegate = ScopedCopyTrackerDelegate {
+                recorder: gix::diff::tree::Recorder::default()
+                    .track_location(Some(gix::diff::tree::recorder::Location::Path)),
+                tracker: gix::diff::rewrites::Tracker::new(COPY_REWRITES),
+                target_paths: &target_paths,
+                has_target: false,
+            };
+            gix::diff::tree(
+                gix::objs::TreeRefIter::from_bytes(&root_tree.data, root_tree.id.kind()),
+                gix::objs::TreeRefIter::from_bytes(&head_tree.data, head_tree.id.kind()),
+                &mut gix::diff::tree::State::default(),
+                &repo.objects,
+                &mut delegate,
             )
             .map_err(|err| BackendError::Other(err.into()))?;
+            if !delegate.has_target {
+                return Ok(futures::stream::empty().boxed());
+            }
+
+            delegate
+                .tracker
+                .emit(
+                    |dest, source| {
+                        let Some(source) = source else {
+                            return std::ops::ControlFlow::Continue(());
+                        };
+                        let source_id = match source.change {
+                            gix::diff::tree::visit::Change::Modification {
+                                previous_oid, ..
+                            } => *previous_oid,
+                            change => change.oid_and_entry_mode().0.to_owned(),
+                        };
+                        records.push(make_copy_record(
+                            source.location,
+                            source_id.as_ref(),
+                            dest.location,
+                        ));
+                        std::ops::ControlFlow::Continue(())
+                    },
+                    &mut self.new_diff_platform()?,
+                    &repo.objects,
+                    |_| Ok::<(), std::convert::Infallible>(()),
+                    Default::default(),
+                )
+                .map_err(|err| BackendError::Other(err.into()))?;
+        } else {
+            root_tree
+                .changes()
+                .map_err(|err| BackendError::Other(err.into()))?
+                .options(|opts| {
+                    opts.track_path().track_rewrites(Some(COPY_REWRITES));
+                })
+                .for_each_to_obtain_tree_with_cache(
+                    &head_tree,
+                    &mut self.new_diff_platform()?,
+                    |change| {
+                        let gix::object::tree::diff::Change::Rewrite {
+                            source_location,
+                            source_entry_mode,
+                            source_id,
+                            entry_mode: dest_entry_mode,
+                            location: dest_location,
+                            ..
+                        } = change
+                        else {
+                            return Ok(gix::object::tree::diff::Action::Continue(()));
+                        };
+                        // TODO: Renamed symlinks cannot be returned because CopyRecord
+                        // expects `source_file: FileId`.
+                        if source_entry_mode.is_blob() && dest_entry_mode.is_blob() {
+                            records.push(make_copy_record(
+                                source_location,
+                                source_id.as_ref(),
+                                dest_location,
+                            ));
+                        }
+                        Ok(gix::object::tree::diff::Action::Continue(()))
+                    },
+                )
+                .map_err(|err| BackendError::Other(err.into()))?;
+        }
         Ok(futures::stream::iter(records).boxed())
     }
 
@@ -1672,6 +1733,73 @@ recover.
             source: Box::new(err),
         })?;
     Ok(id.detach())
+}
+
+fn has_candidate_copy_target(
+    root_tree: &gix::Tree<'_>,
+    head_tree: &gix::Tree<'_>,
+    paths: &[RepoPathBuf],
+) -> BackendResult<bool> {
+    for path in paths {
+        let components = || path.components().map(|c| c.as_internal_str().as_bytes());
+        let Some(head_entry) = head_tree
+            .lookup_entry(components())
+            .map_err(|err| BackendError::Other(err.into()))?
+        else {
+            continue;
+        };
+        if !head_entry.mode().is_blob() {
+            continue;
+        }
+        let root_entry = root_tree
+            .lookup_entry(components())
+            .map_err(|err| BackendError::Other(err.into()))?;
+        if root_entry.is_none_or(|entry| entry.mode().is_tree()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+struct ScopedCopyTrackerDelegate<'a> {
+    recorder: gix::diff::tree::Recorder,
+    tracker: gix::diff::rewrites::Tracker<gix::diff::tree::visit::Change>,
+    target_paths: &'a HashSet<&'a [u8]>,
+    has_target: bool,
+}
+
+impl gix::diff::tree::Visit for ScopedCopyTrackerDelegate<'_> {
+    fn pop_front_tracked_path_and_set_current(&mut self) {
+        self.recorder.pop_front_tracked_path_and_set_current();
+    }
+
+    fn push_back_tracked_path_component(&mut self, component: &gix::bstr::BStr) {
+        self.recorder.push_back_tracked_path_component(component);
+    }
+
+    fn push_path_component(&mut self, component: &gix::bstr::BStr) {
+        self.recorder.push_path_component(component);
+    }
+
+    fn pop_path_component(&mut self) {
+        self.recorder.pop_path_component();
+    }
+
+    fn visit(&mut self, change: gix::diff::tree::visit::Change) -> gix::diff::tree::visit::Action {
+        if !gix::diff::rewrites::tracker::Change::entry_mode(&change).is_blob() {
+            return std::ops::ControlFlow::Continue(());
+        }
+        let path = self.recorder.path();
+        if matches!(&change, gix::diff::tree::visit::Change::Addition { .. }) {
+            let path_bytes: &[u8] = path.as_ref();
+            if !self.target_paths.contains(path_bytes) {
+                return std::ops::ControlFlow::Continue(());
+            }
+            self.has_target = true;
+        }
+        self.tracker.try_push_change(change, path);
+        std::ops::ControlFlow::Continue(())
+    }
 }
 
 #[cfg(test)]
@@ -2248,6 +2376,100 @@ mod tests {
             copy_records(after, before)?.as_slice(),
             [Err(BackendError::ReadObject { .. })]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn copy_records_scoped_paths_skip_unrelated_entries() -> TestResult {
+        let settings = backend_settings();
+        let temp_dir = new_temp_dir();
+        let store_path = temp_dir.path();
+        let git_repo_path = temp_dir.path().join("git");
+        let git_repo = git_init(git_repo_path, gix::hash::Kind::default());
+
+        let write_tree = |entries: &[(&str, gix::ObjectId)]| -> TestResult<gix::ObjectId> {
+            let tree = gix::objs::Tree {
+                entries: entries
+                    .iter()
+                    .map(|(filename, oid)| gix::objs::tree::Entry {
+                        mode: gix::object::tree::EntryKind::Blob.into(),
+                        filename: (*filename).into(),
+                        oid: *oid,
+                    })
+                    .collect(),
+            };
+            Ok(git_repo.write_object(&tree)?.detach())
+        };
+        let invalid_blob = git_repo.write_blob(b"unrelated\n")?.detach();
+        let mod_before = git_repo.write_blob(b"v1\n")?.detach();
+        let mod_after = git_repo.write_blob(b"v2\n")?.detach();
+        let src_before = git_repo
+            .write_blob(b"line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\n")?
+            .detach();
+        let src_after = git_repo
+            .write_blob(b"line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8-mod\n")?
+            .detach();
+        let copy_blob = git_repo
+            .write_blob(b"line1\nline2\nline3\nline4\nline5\nline6\nline7\nchanged\n")?
+            .detach();
+
+        // Include an unrelated invalid path rename ("zfile" -> "zfile/") after
+        // the valid entries so any commit-wide rewrite pass fails with
+        // ReadObject (and without affecting sibling path popping for valid
+        // entries).
+        let before_tree = write_tree(&[
+            ("modified", mod_before),
+            ("src", src_before),
+            ("zfile", invalid_blob),
+        ])?;
+        let after_tree = write_tree(&[
+            ("copy", copy_blob),
+            ("modified", mod_after),
+            ("src", src_after),
+            ("zfile/", invalid_blob),
+        ])?;
+        let signature = gix::actor::Signature {
+            name: GIT_USER.into(),
+            email: GIT_EMAIL.into(),
+            time: gix::date::Time::now_utc(),
+        };
+        let commit = |reference: &str, tree| {
+            git_repo.commit_as(
+                signature.to_ref(&mut TimeBuf::default()),
+                signature.to_ref(&mut TimeBuf::default()),
+                reference,
+                "commit",
+                tree,
+                [] as [gix::ObjectId; 0],
+            )
+        };
+        let before = commit("refs/heads/before", before_tree)?.detach();
+        let after = commit("refs/heads/after", after_tree)?.detach();
+        let before_id = CommitId::from_bytes(before.as_bytes());
+        let after_id = CommitId::from_bytes(after.as_bytes());
+
+        let backend = GitBackend::init_external(&settings, store_path, git_repo.path())?;
+        let scoped = |paths: &[&str]| -> TestResult<Vec<_>> {
+            let paths: Vec<_> = paths
+                .iter()
+                .map(|p| RepoPathBuf::from_internal_string(*p).unwrap())
+                .collect();
+            Ok(backend
+                .get_copy_records(Some(&paths), &before_id, &after_id)?
+                .collect()
+                .block_on())
+        };
+
+        // Empty slice and modified-only target must not inspect unrelated renames.
+        assert!(scoped(&[])?.is_empty());
+        assert!(scoped(&["modified"])?.is_empty());
+
+        // Scoped copy target still detects an inexact copy without touching "file/".
+        let records = scoped(&["copy"])?;
+        assert_eq!(records.len(), 1);
+        let record = records[0].as_ref().unwrap();
+        assert_eq!(record.source.as_internal_file_string(), "src");
+        assert_eq!(record.target.as_internal_file_string(), "copy");
         Ok(())
     }
 

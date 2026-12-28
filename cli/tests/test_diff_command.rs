@@ -4395,3 +4395,124 @@ fn test_diff_stat_max_bar_width() {
     [EOF]
     ");
 }
+
+#[test]
+fn test_diff_scoped_paths_skip_unrelated_copy_detection() -> TestResult {
+    let test_env = TestEnvironment::default();
+    test_env.run_jj_in(".", ["git", "init", "repo"]).success();
+    let work_dir = test_env.work_dir("repo");
+    let git_repo = gix::open(work_dir.root().join(".jj/repo/store/git"))?;
+
+    let write_tree =
+        |entries: &[(&str, gix::object::tree::EntryKind, gix::ObjectId)]| -> TestResult<gix::ObjectId> {
+        let tree = gix::objs::Tree {
+            entries: entries
+                .iter()
+                .map(|(filename, kind, oid)| gix::objs::tree::Entry {
+                    mode: (*kind).into(),
+                    filename: (*filename).into(),
+                    oid: *oid,
+                })
+                .collect(),
+        };
+        Ok(git_repo.write_object(&tree)?.detach())
+    };
+    let blob = gix::object::tree::EntryKind::Blob;
+    let tree = gix::object::tree::EntryKind::Tree;
+    let invalid_blob = git_repo.write_blob(b"unrelated\n")?.detach();
+    let mod_before = git_repo.write_blob(b"v1\n")?.detach();
+    let mod_after = git_repo.write_blob(b"v2\n")?.detach();
+    let src_before = git_repo
+        .write_blob(b"line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\n")?
+        .detach();
+    let src_after = git_repo
+        .write_blob(b"line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8-mod\n")?
+        .detach();
+    let copy_blob = git_repo
+        .write_blob(b"line1\nline2\nline3\nline4\nline5\nline6\nline7\nchanged\n")?
+        .detach();
+
+    // Put an invalid path rename ("sub/zfile" -> "sub/zfile/") inside a
+    // subdirectory that the matcher never enters, after the valid entries, so
+    // any commit-wide rewrite detection pass fails with ReadObject.
+    let sub_before = write_tree(&[("zfile", blob, invalid_blob)])?;
+    let sub_after = write_tree(&[("zfile/", blob, invalid_blob)])?;
+    let before_tree = write_tree(&[
+        ("modified", blob, mod_before),
+        ("src", blob, src_before),
+        ("sub", tree, sub_before),
+    ])?;
+    let after_tree = write_tree(&[
+        ("copy", blob, copy_blob),
+        ("modified", blob, mod_after),
+        ("src", blob, src_after),
+        ("sub", tree, sub_after),
+    ])?;
+    let signature = gix::actor::Signature {
+        name: "Test User".into(),
+        email: "test.user@example.com".into(),
+        time: gix::date::Time::new(0, 0),
+    };
+    let mut time_buf = gix::date::parse::TimeBuf::default();
+    let sig = signature.to_ref(&mut time_buf);
+    let before = git_repo
+        .commit_as(
+            sig,
+            sig,
+            "refs/heads/before",
+            "before",
+            before_tree,
+            [] as [gix::ObjectId; 0],
+        )?
+        .detach();
+    git_repo.commit_as(sig, sig, "refs/heads/after", "after", after_tree, [before])?;
+
+    work_dir
+        .run_jj(["--ignore-working-copy", "git", "import"])
+        .success();
+
+    let output = work_dir.run_jj([
+        "--ignore-working-copy",
+        "diff",
+        "--git",
+        "-r",
+        "after",
+        "modified",
+    ]);
+    insta::assert_snapshot!(output, @"
+    diff --git a/modified b/modified
+    index 626799f0f8..8c1384d825 100644
+    --- a/modified
+    +++ b/modified
+    @@ -1,1 +1,1 @@ v2
+    -v1
+    +v2
+    [EOF]
+    ");
+
+    let output = work_dir.run_jj([
+        "--ignore-working-copy",
+        "diff",
+        "--git",
+        "-r",
+        "after",
+        "copy",
+    ]);
+    insta::assert_snapshot!(output, @"
+    diff --git a/src b/copy
+    copy from src
+    copy to copy
+    index f62562a216..31a46f651b 100644
+    --- a/src
+    +++ b/copy
+    @@ -5,4 +5,4 @@ line5
+     line5
+     line6
+     line7
+    -line8
+    +changed
+    [EOF]
+    ");
+
+    Ok(())
+}
